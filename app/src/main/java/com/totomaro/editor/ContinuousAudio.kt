@@ -16,12 +16,13 @@ internal fun retained(start:Long,end:Long,cuts:List<Span>):List<Span>{
  if(cursor<end)result.add(Span(cursor,end));return result
 }
 internal fun sourceFrame(spans:List<Span>,played:Long,end:Long):Long{var n=played.coerceAtLeast(0);for(s in spans){val len=s.end-s.start;if(n<len)return s.start+n;n-=len};return end}
-class ContinuousAudio(private val pcm:Pcm,private val spans:List<Span>,private val speed:Float,private val finished:(String?)->Unit){
+interface EditorPlayback { val position:Long; fun cancel(); fun start() }
+class ContinuousAudio(private val pcm:Pcm,private val spans:List<Span>,private val speed:Float,private val finished:(String?)->Unit):EditorPlayback{
  @Volatile private var cancelled=false
  @Volatile private var played=0L
- val position:Long get()=sourceFrame(spans,played,pcm.frames)*1000/pcm.rate
- fun cancel(){cancelled=true}
- fun start(){Thread({run()},"continuous-pcm").start()}
+ override val position:Long get()=sourceFrame(spans,played,pcm.frames)*1000/pcm.rate
+ override fun cancel(){cancelled=true}
+ override fun start(){Thread({run()},"continuous-pcm").start()}
  private fun run(){var track:AudioTrack?=null;var failure:String?=null
  try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
  val mask=if(pcm.channels==1)AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
