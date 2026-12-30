@@ -88,8 +88,8 @@ class MainActivity : Activity() {
   val r=selected?:return;val tree=folder?:return
   if(loading||saving||pcm==null){toast("음성 준비 완료 후 실행해 주세요");return}
   val regions=cuts.toList();val data=pcm!!;val snapshot=records.map{it.name}.toSet()
-  AlertDialog.Builder(this).setTitle("속도 테스트 (BETA)").setMessage("현재 녹음 및 삭제 구간으로 각 방식 3회 측정합니다. 저장 테스트는 선택 폴더에 임시 파일을 만들고 삭제합니다. 재생은 일시정지됩니다.").setItems(arrayOf("불러오기 테스트","저장 테스트")){_,which->
-   if(which==1&&regions.sumOf{it.b-it.a}>=duration){toast("남은 음성이 없습니다");return@setItems}
+  fun runBenchmark(which:Int){
+   if(which==1&&regions.sumOf{it.b-it.a}>=duration){toast("남은 음성이 없습니다");return}
    pauseEditor();saving=true
    val progress=ProgressDialog.show(this,"속도 테스트","측정 중 · 잠시 기다려 주세요",true,false)
    worker.execute{
@@ -122,7 +122,24 @@ class MainActivity : Activity() {
      }
     }finally{runOnUiThread{saving=false;progress.dismiss();if(!isFinishing&&!isDestroyed){val result=report.toString();val view=ScrollView(this).apply{addView(text(result,14f).apply{setTextIsSelectable(true)})};AlertDialog.Builder(this).setTitle("측정 결과").setView(view).setPositiveButton("결과 복사"){_,_->(getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(ClipData.newPlainText("속도 테스트",result));toast("복사 완료")}.setNegativeButton("닫기",null).show()}}}
    }
-  }.setNegativeButton("취소",null).show()
+  }
+  val panel=LinearLayout(this).apply{
+   orientation=LinearLayout.VERTICAL
+   background=rounded(0xfffff5f9.toInt(),20)
+   setPadding(dp(16),dp(12),dp(16),dp(8))
+  }
+  panel.addView(text("속도 테스트 (BETA)",20f).apply{setTypeface(typeface,Typeface.BOLD)})
+  panel.addView(text("현재 녹음파일 기준으로 측정",14f))
+  val dialog=AlertDialog.Builder(this).setView(panel).create()
+  listOf("불러오기 테스트","저장 테스트").forEachIndexed{which,label->
+   panel.addView(button(label){dialog.dismiss();runBenchmark(which)},LinearLayout.LayoutParams(-1,dp(52)).apply{topMargin=dp(8)})
+  }
+  panel.addView(text("각 방식 3회 측정 · 저장 테스트 파일은 측정 후 삭제 · 재생 일시정지",12f))
+  val cancelRow=row().apply{gravity=Gravity.END}
+  cancelRow.addView(button("취소"){dialog.dismiss()}.apply{background=rounded(0xfffff5f9.toInt(),12)},LinearLayout.LayoutParams(dp(76),dp(48)))
+  panel.addView(cancelRow,LinearLayout.LayoutParams(-1,-2))
+  dialog.show()
+  dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
  }
  override fun onBackPressed(){if(saving)return;if(selected!=null)showList() else super.onBackPressed()}
  override fun onStop(){active=false;handler.removeCallbacks(refreshTask);try{contentResolver.unregisterContentObserver(observer)}catch(_:Exception){};super.onStop();pauseEditor();player?.pause()}
