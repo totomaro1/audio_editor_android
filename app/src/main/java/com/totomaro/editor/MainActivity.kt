@@ -105,10 +105,11 @@ class MainActivity : Activity() {
  fun benchmarkDialog(){
   val r=selected?:return
   if(loading||saving||pcm==null){toast("음성 준비 완료 후 실행해 주세요");return}
-  val data=pcm!!
+  val testDuration=duration
+  val testCuts=cuts.toList()
   fun runBenchmark(){
    pauseEditor();saving=true
-   val labels=listOf("A 기존 방식","D 캐시 재사용","E 순수 디코딩","H 최초 PCM","I MediaPlayer 준비","J MediaPlayer + 전체 파형","K 일부 구간 파형","L 부분 PCM 준비")
+   val labels=listOf("M MediaPlayer 재생","N 부분 PCM 연속 재생","P 삭제 구간 연결")
    val total=labels.size*3
    val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
    val started=SystemClock.elapsedRealtime()
@@ -127,19 +128,42 @@ class MainActivity : Activity() {
     var done=0
     fun checkCancel(){if(cancelled.get()||Thread.currentThread().isInterrupted)throw InterruptedException("측정 중단")}
     fun measure(index:Int,task:()->Long?){val times=mutableListOf<Long>();try{repeat(3){trial->checkCancel();handler.post{if(!cancelled.get()){current.text="${labels[index]} · ${trial+1}/3회";statuses[index].text="${labels[index]} · 측정 중"}};val t=SystemClock.elapsedRealtimeNanos();val custom=task();times.add(custom?:((SystemClock.elapsedRealtimeNanos()-t)/1000000));done++;val n=done;handler.post{bar.progress=n;count.text="$n / $total · ${n*100/total}%"}};report.append("${labels[index]}: ${times.sorted()[1]} ms (${times.joinToString()})\n");handler.post{statuses[index].text="${labels[index]} · 완료"}}catch(e:InterruptedException){if(times.isNotEmpty())report.append("${labels[index]}: 부분 결과 ${times.joinToString()} ms\n");throw e}catch(e:Exception){report.append("${labels[index]}: 실패 · ${e.message}\n");done=(index+1)*3;val n=done;handler.post{statuses[index].text="${labels[index]} · 실패";bar.progress=n;count.text="$n / $total · ${n*100/total}%"}}}
-    fun mp(){val p=MediaPlayer();try{p.setDataSource(this,r.uri);p.prepare();checkCancel()}finally{p.release()}}
-    fun decode(waveOnly:Boolean=false,pure:Boolean=false,from:Long=0,to:Long=Long.MAX_VALUE,first:((Long)->Unit)?=null){checkCancel();decodePcm(r,pure=pure,firstPcm=first,waveOnly=waveOnly,fromUs=from,untilUs=to,cancel={cancelled.get()}).file.delete()}
+    fun waitUntil(limit:Long, condition:()->Boolean){val end=SystemClock.elapsedRealtime()+limit;while(!condition()){checkCancel();require(SystemClock.elapsedRealtime()<end){"재생 확인 시간 초과"};Thread.sleep(5)}}
+    fun mpStart():Long{val p=MediaPlayer();val t=SystemClock.elapsedRealtimeNanos();try{p.setDataSource(this,r.uri);p.prepare();p.start();waitUntil(5000){p.currentPosition>0};return (SystemClock.elapsedRealtimeNanos()-t)/1000000}finally{p.release()}}
+    fun trackTest(skip:Boolean):Long{
+     val t=SystemClock.elapsedRealtimeNanos();val files=mutableListOf<Pcm>();var track:AudioTrack?=null
+     val pool=java.util.concurrent.Executors.newSingleThreadExecutor()
+     val stop=java.util.concurrent.atomic.AtomicBoolean(false)
+     fun part(a:Long,b:Long):Pcm=decodePcm(r,fromUs=a*1000,untilUs=b*1000,cancel={cancelled.get()||stop.get()})
+     var pending:java.util.concurrent.Future<Pcm>?=null
+     try{
+      require(testDuration>=3000){"3초 이상 녹음 필요"}
+      val cut=testCuts.firstOrNull{it.a>=500&&it.b+500<=testDuration&&it.b>it.a}
+      val edge=if(skip) cut?.a?:testDuration/3 else 1000L
+      val after=if(skip) cut?.b?:testDuration*2/3 else edge
+      val before=(edge-1000).coerceAtLeast(0)
+      val end=(after+1000).coerceAtMost(testDuration)
+      val first=part(before,edge);files.add(first);checkCancel()
+      pending=pool.submit<Pcm>{part(after,end)}
+      val mask=if(first.channels==1)AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+      val minBuffer=AudioTrack.getMinBufferSize(first.rate,mask,AudioFormat.ENCODING_PCM_16BIT);require(minBuffer>0)
+      val at=AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).setAudioFormat(AudioFormat.Builder().setSampleRate(first.rate).setChannelMask(mask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()).setBufferSizeInBytes(max(minBuffer,first.rate*first.channels/5)).setTransferMode(AudioTrack.MODE_STREAM).build();track=at;require(at.state==AudioTrack.STATE_INITIALIZED)
+      val bytesPerFrame=first.channels*2;val chunk=ByteArray(4096);var frames=0L;var firstMs=-1L
+      fun feed(p:Pcm){require(p.rate==first.rate&&p.channels==first.channels);p.file.inputStream().use{input->while(true){checkCancel();val n=input.read(chunk);if(n<0)break;var off=0;while(off<n){checkCancel();val w=at.write(chunk,off,n-off,AudioTrack.WRITE_NON_BLOCKING);require(w>=0){"AudioTrack 기록 실패 $w"};off+=w;frames+=w/bytesPerFrame;if(firstMs<0&&at.playbackHeadPosition>0)firstMs=(SystemClock.elapsedRealtimeNanos()-t)/1000000;if(w==0)Thread.sleep(5)}}}}
+      at.play();feed(first);waitUntil(5000){at.playbackHeadPosition>0};if(firstMs<0)firstMs=(SystemClock.elapsedRealtimeNanos()-t)/1000000
+      val boundaryFrames=frames;val underruns=at.underrunCount
+      waitUntil(10000){pending!!.isDone};val second=pending!!.get();pending=null;files.add(second)
+      val late=(at.playbackHeadPosition.toLong()>=boundaryFrames);feed(second);waitUntil(5000){at.playbackHeadPosition.toLong()>=frames}
+      report.append("  ${if(skip) "삭제 연결 ${edge}→${after}ms (${if(cut!=null) "설정 구간" else "시험 구간"})" else "연속 연결"}: 버퍼 고갈 증가 ${at.underrunCount-underruns}, 다음 구간 준비 지연 가능 $late\n")
+      return firstMs
+     }finally{stop.set(true);try{track?.stop()}catch(_:Exception){};track?.release();pool.shutdownNow();try{pool.awaitTermination(12,java.util.concurrent.TimeUnit.SECONDS)}catch(_:InterruptedException){};try{if(pending?.isDone==true)pending?.get()?.file?.delete()}catch(_:Exception){};files.forEach{it.file.delete()}}
+    }
     try{
-     measure(0){decode();null}
-     measure(1){require(data.file.isFile&&data.file.length()>0);data.peaks.copyOf();null}
-     measure(2){decode(pure=true);null}
-     measure(3){val t=SystemClock.elapsedRealtimeNanos();var first=-1L;decode(pure=true,to=0,first={first=(SystemClock.elapsedRealtimeNanos()-t)/1000000});require(first>=0);first}
-     measure(4){mp();null}
-     measure(5){mp();decode(waveOnly=true);null}
-     measure(6){val end=duration*1000;val windows= min(20,max(1,(duration/500).toInt()));repeat(windows){i->val from=(end-500000).coerceAtLeast(0)*i/max(1,windows-1);decode(waveOnly=true,from=from,to=from+500000)};null}
-     measure(7){decode(to=500000);null}
+     measure(0){mpStart()}
+     measure(1){trackTest(false)}
+     measure(2){trackTest(true)}
     }catch(e:InterruptedException){report.append("사용자 중단\n")}finally{
-     report.append("D: 현재 열린 PCM 재사용. H: 최초 PCM 출력. I: prepare 완료, 실제 재생 아님. J: 순차 준비 + 전체 파형, PCM 기록 없음. K: 최대 20개 0.5초 구간 분석 비용, 완성 파형 아님. L: 최초 약 0.5초 PCM 임시 기록, AudioTrack 출력은 미측정.\n")
+     report.append("M: 재생 위치 증가까지, N/P: AudioTrack 재생 헤드 증가까지 측정 (실제 스피커 출력 아님). N/P는 약 1초씩 두 구간을 연결하는 실험이며 디코더 탐색 경계 오차 가능. 버퍼 고갈 및 준비 지연은 참고 지표이며 청감상 무끊김을 보장하지 않음.\n")
      handler.post{saving=false;handler.removeCallbacks(clock);progress.dismiss();if(!isFinishing&&!isDestroyed){val result=report.toString();val view=ScrollView(this).apply{addView(text(result,14f).apply{setTextIsSelectable(true)})};AlertDialog.Builder(this).setTitle("측정 결과").setView(view).setPositiveButton("결과 복사"){_,_->(getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(ClipData.newPlainText("속도 테스트",result));toast("복사 완료")}.setNegativeButton("닫기",null).show()}}
     }
    }
@@ -152,7 +176,7 @@ class MainActivity : Activity() {
   panel.addView(text("속도 테스트 (BETA)",20f).apply{setTypeface(typeface,Typeface.BOLD)})
   panel.addView(text("현재 녹음파일 기준으로 측정",14f))
   val dialog=AlertDialog.Builder(this).setView(panel).create()
-  listOf("불러오기 테스트").forEach{label->
+  listOf("재생 성능 테스트").forEach{label->
    panel.addView(button(label){dialog.dismiss();runBenchmark()},LinearLayout.LayoutParams(-1,dp(52)).apply{topMargin=dp(8)})
   }
   panel.addView(text("각 방식 3회 측정 · 재생 일시정지",12f))
