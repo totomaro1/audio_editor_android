@@ -3,6 +3,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
+permissions:
+  contents: write
+concurrency:
+  group: audio-editor-release
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -30,3 +35,11 @@ jobs:
           name: audio-editor-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk audio-editor.apk
+          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" audio-editor.apk --target "$GITHUB_SHA" --title "Audio Editor build ${GITHUB_RUN_NUMBER}" --notes "Automatic APK build from ${GITHUB_SHA}" --latest
